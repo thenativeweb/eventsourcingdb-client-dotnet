@@ -302,7 +302,8 @@ public class Client : IClient
         return ApiVersion.V2;
     }
 
-    private static JsonSerializerOptions CreateDefaultDataSerializerOptions()
+    // Internal, so that the events of EventSourcingDbModelFactory read their data as a client does.
+    internal static JsonSerializerOptions CreateDefaultDataSerializerOptions()
     {
         return new JsonSerializerOptions
         {
