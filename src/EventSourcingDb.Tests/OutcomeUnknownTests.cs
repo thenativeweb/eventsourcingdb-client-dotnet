@@ -17,6 +17,16 @@ public sealed class OutcomeUnknownTests
 
     private static readonly string[] _apiVersions = ["v1", "v2"];
 
+    // The beginning of a refusal with the status 400, whose Content-Length announces more of its
+    // text than follows.
+    private const string BeginningOfARefusal =
+        "HTTP/1.1 400 Bad Request\r\n" +
+        "Server: EventSourcingDB/0.0.0\r\n" +
+        "Content-Type: text/plain; charset=utf-8\r\n" +
+        "Content-Length: 100\r\n" +
+        "\r\n" +
+        "refus";
+
     public static TheoryData<string, string> Writes => Cross(_apiVersions, TestRequests.Writes);
 
     public static TheoryData<string, string> WritesOfTheV2Api => Cross(["v2"], TestRequests.Writes);
@@ -337,6 +347,60 @@ public sealed class OutcomeUnknownTests
 
     [Theory]
     [MemberData(nameof(Writes))]
+    public async Task ReportsAWriteThatTheServerRefusesWithAStatusAsNotStoredEvenIfItsTextBreaksOff(string apiVersion, string request)
+    {
+        // The status alone tells that the server refused the write, so the text that describes
+        // the refusal does not have to arrive.
+        await using var server = new StallingTestServer((write, _) => write(BeginningOfARefusal), closeAfterResponding: true);
+        var client = ProbeAnsweringHandler.CreateClient(apiVersion, server.BaseUrl, TimeSpan.FromSeconds(5));
+
+        var exception = await RunAsync(client, request);
+
+        var readFailure = AssertRefusalWithoutText(exception);
+        Assert.Equal(HttpRequestError.ResponseEnded, Assert.IsType<HttpRequestException>(readFailure).HttpRequestError);
+    }
+
+    [Theory]
+    [MemberData(nameof(Writes))]
+    public async Task ReportsAWriteThatTheServerRefusesWithAStatusAsNotStoredEvenIfItsTextStalls(string apiVersion, string request)
+    {
+        await using var server = new StallingTestServer((write, _) => write(BeginningOfARefusal));
+        var client = ProbeAnsweringHandler.CreateClient(apiVersion, server.BaseUrl, TimeSpan.FromMilliseconds(200));
+
+        var exception = await RunAsync(client, request);
+
+        Assert.IsType<ConnectionStalledException>(AssertRefusalWithoutText(exception));
+    }
+
+    [Theory]
+    [MemberData(nameof(Writes))]
+    public async Task ReportsAWriteThatTheCallerCancelsWhileTheTextOfARefusalIsReadAsOfUnknownOutcome(string apiVersion, string request)
+    {
+        // The text never arrives completely, so the cancellation meets the client while it reads
+        // the text, or just before.
+        await using var server = new StallingTestServer((write, _) => write(BeginningOfARefusal));
+        var headersArrivedHandler = new HeadersArrivedHandler(new SocketsHttpHandler());
+        using var httpClient = new HttpClient(new ProbeAnsweringHandler(apiVersion, headersArrivedHandler))
+        {
+            BaseAddress = server.BaseUrl,
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
+        var client = new Client(httpClient, new ClientOptions { StallTimeout = TimeSpan.FromSeconds(5) }, null, null);
+        using var source = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+
+        var running = TestRequests.RunAsync(client, request, source.Token);
+        await headersArrivedHandler.HeadersArrived.WaitAsync(_guardTimeout, TestContext.Current.CancellationToken);
+        await source.CancelAsync();
+
+        var exception = await Record.ExceptionAsync(() => running);
+
+        var outcomeUnknownException = Assert.IsType<OutcomeUnknownException>(exception);
+        var canceledException = Assert.IsAssignableFrom<OperationCanceledException>(outcomeUnknownException.InnerException);
+        Assert.Equal(source.Token, canceledException.CancellationToken);
+    }
+
+    [Theory]
+    [MemberData(nameof(Writes))]
     public async Task ReportsAWriteThatTheCallerCancelsAfterSendingAsOfUnknownOutcome(string apiVersion, string request)
     {
         await using var server = new StallingTestServer((_, _) => Task.CompletedTask);
@@ -468,6 +532,18 @@ public sealed class OutcomeUnknownTests
         return TestRequests.Item("v2", "error", """{"code":"CODE","description":"refused","details":{}}""".Replace("CODE", code, StringComparison.Ordinal));
     }
 
+    // A refusal whose text cannot be read keeps its status, is described by the status alone, and
+    // holds what kept its text from being read, which this returns.
+    private static Exception? AssertRefusalWithoutText(Exception? exception)
+    {
+        var dbApiException = Assert.IsType<DbApiException>(exception);
+        Assert.Equal(HttpStatusCode.BadRequest, dbApiException.Status);
+        Assert.Equal(string.Empty, dbApiException.Description);
+        Assert.Equal("EventSourcingDB answered with the status 400.", dbApiException.Message);
+
+        return dbApiException.InnerException;
+    }
+
     private static Task<Exception?> RunAsync(FakeServer server, string request)
     {
         return RunAsync(server.CreateClient(), request);
@@ -536,5 +612,22 @@ internal sealed class UnsentRequestHandler(string apiVersion, Func<Exception> fa
         }
 
         throw fail();
+    }
+}
+
+// Tells once the headers of a response have arrived, so that a test can act while its content is
+// read.
+internal sealed class HeadersArrivedHandler(HttpMessageHandler innerHandler) : DelegatingHandler(innerHandler)
+{
+    private readonly TaskCompletionSource _headersArrived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task HeadersArrived => _headersArrived.Task;
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var response = await base.SendAsync(request, cancellationToken);
+        _headersArrived.TrySetResult();
+
+        return response;
     }
 }
