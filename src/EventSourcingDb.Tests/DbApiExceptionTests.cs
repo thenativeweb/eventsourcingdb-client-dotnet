@@ -200,4 +200,27 @@ public sealed class DbApiExceptionTests
 
         Assert.Equal("Server must be EventSourcingDB.", exception.Message);
     }
+
+    [Theory]
+    [InlineData("v1", "200 OK")]
+    [InlineData("v1", "502 Bad Gateway")]
+    [InlineData("v2", "200 OK")]
+    [InlineData("v2", "502 Bad Gateway")]
+    public async Task FailsIfAnAnswerIsNotFromEventSourcingDbEvenIfItsTextBreaksOff(string apiVersion, string statusLine)
+    {
+        // The text of an answer is read only once its Server header has been checked, so a
+        // failure to read the text does not hide where the answer comes from.
+        await using var server = new StallingTestServer((write, _) => write(
+            $"HTTP/1.1 {statusLine}\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\n" +
+            "Content-Length: 100\r\n" +
+            "\r\n" +
+            "bad"
+        ), closeAfterResponding: true);
+        var client = ProbeAnsweringHandler.CreateClient(apiVersion, server.BaseUrl, TimeSpan.FromSeconds(5));
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => client.ReadEventTypeAsync("io.eventsourcingdb.test", TestContext.Current.CancellationToken));
+
+        Assert.Equal("Server must be EventSourcingDB.", exception.Message);
+    }
 }

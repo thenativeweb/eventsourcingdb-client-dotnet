@@ -10,12 +10,17 @@ public static class HttpResponseExtensions
 {
     public static void ThrowIfNotValidServerHeader(this HttpResponseMessage response)
     {
-        var serverHeader = response.Headers.Server.ToString();
-
-        if (string.IsNullOrEmpty(serverHeader) || !serverHeader.StartsWith("EventSourcingDB/", StringComparison.Ordinal))
+        if (!response.HasValidServerHeader())
         {
             throw new InvalidOperationException("Server must be EventSourcingDB.");
         }
+    }
+
+    internal static bool HasValidServerHeader(this HttpResponseMessage response)
+    {
+        var serverHeader = response.Headers.Server.ToString();
+
+        return !string.IsNullOrEmpty(serverHeader) && serverHeader.StartsWith("EventSourcingDB/", StringComparison.Ordinal);
     }
 
     internal static async Task ThrowIfNotSuccessStatusCode(

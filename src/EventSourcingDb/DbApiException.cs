@@ -17,7 +17,20 @@ public class DbApiException : Exception
         string? code = null,
         JsonElement? details = null,
         TimeSpan? retryAfter = null
-    ) : base(CreateMessage(status, description))
+    ) : this(status, description, code, details, retryAfter, innerException: null)
+    {
+    }
+
+    // Internal, so that the client can keep the failure to read the text of an error as its inner
+    // exception, without changing the public constructor.
+    internal DbApiException(
+        HttpStatusCode status,
+        string description,
+        string? code,
+        JsonElement? details,
+        TimeSpan? retryAfter,
+        Exception? innerException
+    ) : base(CreateMessage(status, description), innerException)
     {
         Status = status;
         Description = description;

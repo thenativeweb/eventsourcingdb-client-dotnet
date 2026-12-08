@@ -62,9 +62,10 @@ internal sealed class ServerConnection(
 
     // Sends a request and fails with a ConnectionStalledException once nothing arrives from the
     // server for the stall timeout, whether while waiting for the response headers, while reading
-    // a response that is read completely before it is returned (ResponseContentRead), or while
-    // reading the content of a streamed response (ResponseHeadersRead) later on. The request
-    // carries the API token, unless withApiToken is false, as for the pings.
+    // a response that is read completely before it is returned (ResponseContentRead, see below),
+    // or while reading the content of a response later on, such as a stream (ResponseHeadersRead)
+    // or the text of an error. The request carries the API token, unless withApiToken is false, as
+    // for the pings.
     public async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request,
         HttpCompletionOption completionOption,
@@ -102,7 +103,12 @@ internal sealed class ServerConnection(
 
         response.Content = new StallDetectingContent(response.Content, StallTimeout, CreateConnectionStalledException);
 
-        if (completionOption is HttpCompletionOption.ResponseContentRead)
+        // Only an answer of 200 from EventSourcingDB is read here. Any other answer is left to the
+        // caller, which checks its Server header and its status before it reads its text, so that
+        // a failure to read the text hides neither of them.
+        if (completionOption is HttpCompletionOption.ResponseContentRead &&
+            response.StatusCode is HttpStatusCode.OK &&
+            response.HasValidServerHeader())
         {
             try
             {
@@ -120,22 +126,37 @@ internal sealed class ServerConnection(
     }
 
     // Reads an answer that is not 200 as the error that the server reports with it, which is
-    // plain text.
+    // plain text. The status alone tells what the server did, so if the text cannot be read, as
+    // when the connection breaks off or stalls within it, the error keeps its status, without a
+    // description, and with the failure to read the text as its inner exception. Only a
+    // cancellation by the caller ends the read as a cancellation, as it ends any other step.
     public static async Task<DbApiException> ReadStatusErrorAsync(
         HttpResponseMessage response,
         Func<HttpStatusCode, string, string?> getCode,
         CancellationToken token)
     {
-        var text = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+        var description = string.Empty;
+        Exception? readFailure = null;
 
-        // The server ends the text with a line break, which is not part of the description.
-        var description = text.TrimEnd('\r', '\n');
+        try
+        {
+            var text = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+
+            // The server ends the text with a line break, which is not part of the description.
+            description = text.TrimEnd('\r', '\n');
+        }
+        catch (Exception exception) when (!token.IsCancellationRequested)
+        {
+            readFailure = exception;
+        }
 
         return new DbApiException(
             response.StatusCode,
             description,
             getCode(response.StatusCode, description),
-            retryAfter: GetRetryAfter(response)
+            details: null,
+            retryAfter: GetRetryAfter(response),
+            innerException: readFailure
         );
     }
 
