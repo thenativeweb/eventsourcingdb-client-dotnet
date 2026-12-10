@@ -21,9 +21,13 @@ public static class ServiceCollectionExtensions
         JsonSerializerOptions? jsonSerializerOptions = null
     )
     {
+        // The annotations of the options are checked when the application starts, so that an
+        // application without an address or an API token does not start, rather than fail every
+        // request, and keep trying again, as something that tries again would.
         services
             .AddOptions<EventSourcingDbOptions>()
             .Bind(configuration.GetSection("EventSourcingDb"))
+            .ValidateDataAnnotations()
             .ValidateOnStart();
 
         if (configureOptions is not null)
